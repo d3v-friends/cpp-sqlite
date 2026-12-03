@@ -17,8 +17,8 @@ function(target_settings _TARGET)
                 /W4
                 /utf-8
                 /permissive-
-                /Zc:preprocessor   # ctls IASSERT의 __VA_OPT__
-                /bigobj            # td_api.hpp + 템플릿 인스턴스 많은 파일
+                /Zc:preprocessor   # 매크로의 __VA_OPT__
+                /bigobj            # 템플릿 인스턴스 많은 파일
         )
     else ()
         target_compile_options(${_TARGET} PRIVATE -Wall -Wextra -Wpedantic)

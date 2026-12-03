@@ -8,6 +8,7 @@
 #include <ctls/ctls.hpp>
 
 #include "csql/cursor.hpp"
+#include "csql/cursor_trx.hpp"
 #include "csql/sqlite_row.hpp"
 
 namespace csql {
@@ -80,6 +81,30 @@ namespace csql {
     }
 
     template <row_mappable R> ctls::result<std::vector<R>> bind_all(cursor& cur) {
+        std::vector<R> res;
+
+        while (true) {
+            auto next = cur.next();
+            if (!next) {
+                return next;
+            }
+
+            if (next->is_empty()) {
+                break;
+            }
+
+            auto item = bind_row<R>(*next);
+            if (!item) {
+                return item;
+            }
+
+            res.push_back(std::move(*item));
+        }
+
+        return res;
+    }
+
+    template <row_mappable R> ctls::result<std::vector<R>> bind_all(cursor_trx& cur) {
         std::vector<R> res;
 
         while (true) {
