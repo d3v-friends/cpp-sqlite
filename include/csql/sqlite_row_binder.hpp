@@ -128,3 +128,31 @@ namespace csql {
         return res;
     }
 } // namespace csql
+
+// IMAKE_COLUMNS(구조체, 필드...) -> static constexpr auto columns() 생성 (컬럼 이름 =
+// 필드 이름) 전처리기는 같은 매크로를 재귀 호출할 수 없음
+// -> 다음 호출을 "CSQL_DETAIL_COLS_AGAIN CSQL_DETAIL_PARENS" 로 미뤄두고,
+//    CSQL_DETAIL_EXPAND 가 다시 훑을 때마다 한 단계씩 펼침
+// -> 4단계 x 4번 중첩이면 필드 86 개까지 처리 가능 (clang 으로 실측, 87 개부터 실패)
+// -> __VA_OPT__ 를 쓰므로 MSVC 는 /Zc:preprocessor 필요
+#define CSQL_DETAIL_PARENS ()
+#define CSQL_DETAIL_EXPAND(...)                                                          \
+    CSQL_DETAIL_EXPAND3(                                                                 \
+        CSQL_DETAIL_EXPAND3(CSQL_DETAIL_EXPAND3(CSQL_DETAIL_EXPAND3(__VA_ARGS__))))
+#define CSQL_DETAIL_EXPAND3(...)                                                         \
+    CSQL_DETAIL_EXPAND2(                                                                 \
+        CSQL_DETAIL_EXPAND2(CSQL_DETAIL_EXPAND2(CSQL_DETAIL_EXPAND2(__VA_ARGS__))))
+#define CSQL_DETAIL_EXPAND2(...)                                                         \
+    CSQL_DETAIL_EXPAND1(                                                                 \
+        CSQL_DETAIL_EXPAND1(CSQL_DETAIL_EXPAND1(CSQL_DETAIL_EXPAND1(__VA_ARGS__))))
+#define CSQL_DETAIL_EXPAND1(...) __VA_ARGS__
+
+#define CSQL_DETAIL_COLS(T, f, ...)                                                      \
+    csql::col(#f, &T::f)                                                                 \
+        __VA_OPT__(, CSQL_DETAIL_COLS_AGAIN CSQL_DETAIL_PARENS(T, __VA_ARGS__))
+#define CSQL_DETAIL_COLS_AGAIN() CSQL_DETAIL_COLS
+
+#define IMAKE_COLUMNS(T, ...)                                                            \
+    static constexpr auto columns() {                                                    \
+        return std::tuple{CSQL_DETAIL_EXPAND(CSQL_DETAIL_COLS(T, __VA_ARGS__))};         \
+    }

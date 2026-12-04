@@ -1,6 +1,6 @@
 {
   "name": "cpp-sqlite",
-  "version-string": "0.0.10",
+  "version-string": "0.0.11",
   "$package-name": "csql",
   "$cpp-version": "20",
   "dependencies": [
