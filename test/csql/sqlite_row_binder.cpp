@@ -7,6 +7,8 @@
 // - bind_all(cursor_trx&): database_trx 를 직접 만들어서 확인 (manager::transact 가 하는 것과 같음)
 // - bind_all(result<cursor>) / bind_all(result<cursor_trx>)
 //                        : db->query / trx->query 결과를 바로 넘겨서 성공·실패 전달 확인
+// - bind_one(result<cursor>) / bind_one(result<cursor_trx>)
+//                        : 한 행 / 여러 행(첫 행) / 행 없음("not found row") / 실패 전달 / lock 확인
 // - IMAKE_COLUMNS        : 손으로 쓴 columns() 와 static_assert 로 비교 + bind_row / bind_all 로 실제 바인딩
 #include <cstdint>
 #include <map>
@@ -205,6 +207,26 @@ namespace {
     static_assert(std::is_same_v<decltype(csql::bind_all<user>(
                                      std::declval<ctls::result<csql::cursor_trx>>())),
                                  ctls::result<std::vector<user>>>);
+
+    // bind_one(ctls::result<cursor>) / bind_one(ctls::result<cursor_trx>)
+    template <class S, class C>
+    concept bind_one_rvalue_callable =
+        requires(ctls::result<C>&& r) { csql::bind_one<S>(std::move(r)); };
+    template <class S, class C>
+    concept bind_one_lvalue_callable = requires(ctls::result<C>& r) { csql::bind_one<S>(r); };
+
+    static_assert(bind_one_rvalue_callable<user, csql::cursor>);
+    static_assert(bind_one_rvalue_callable<user, csql::cursor_trx>);
+    static_assert(!bind_one_rvalue_callable<not_mappable, csql::cursor>);
+    static_assert(!bind_one_rvalue_callable<not_mappable, csql::cursor_trx>);
+    static_assert(!bind_one_lvalue_callable<user, csql::cursor>);
+    static_assert(!bind_one_lvalue_callable<user, csql::cursor_trx>);
+    static_assert(std::is_same_v<decltype(csql::bind_one<user>(
+                                     std::declval<ctls::result<csql::cursor>>())),
+                                 ctls::result<user>>);
+    static_assert(std::is_same_v<decltype(csql::bind_one<user>(
+                                     std::declval<ctls::result<csql::cursor_trx>>())),
+                                 ctls::result<user>>);
 
     // ---------------------------------------------------------------- col (실행)
     TEST(ColTest, StoresNameAndMember) {
@@ -779,6 +801,107 @@ namespace {
         db->get_mutex().unlock();
     }
 
+    // ---------------------------------------------------------------- bind_one (result<cursor>)
+    TEST_F(BindAllTest, OneReturnsSingleRow) {
+        exec_ok("INSERT INTO users VALUES(1, 'alice', 9.5, X'0102')");
+        auto res = csql::bind_one<user>(db->query("SELECT id, name, score, avatar FROM users"));
+        ASSERT_TRUE(res) << message_of(res);
+        EXPECT_EQ(res->id, 1);
+        EXPECT_EQ(res->name, "alice");
+        EXPECT_DOUBLE_EQ(*res->score, 9.5);
+        EXPECT_EQ(*res->avatar, (csql::sqlite_blob{1, 2}));
+    }
+
+    TEST_F(BindAllTest, OneWithBindArgs) {
+        exec_ok("INSERT INTO users VALUES(1, 'a', NULL, NULL), (2, 'b', NULL, NULL)");
+        auto res = csql::bind_one<user>(db->query(
+            "SELECT id, name, score, avatar FROM users WHERE id = ?", csql::sqlite_int64{2}));
+        ASSERT_TRUE(res) << message_of(res);
+        EXPECT_EQ(res->name, "b");
+        EXPECT_FALSE(res->score.has_value());
+        EXPECT_FALSE(res->avatar.has_value());
+    }
+
+    TEST_F(BindAllTest, OneMovedFromLvalue) {
+        auto cur = db->query("SELECT 5 AS id");
+        ASSERT_TRUE(cur) << message_of(cur);
+        auto res = csql::bind_one<only_id>(std::move(cur));
+        ASSERT_TRUE(res) << message_of(res);
+        EXPECT_EQ(res->id, 5);
+    }
+
+    TEST_F(BindAllTest, OneReturnsFirstOfManyRows) {
+        // 여러 행이면 실패가 아니라 첫 행을 돌려준다 (지금 동작)
+        auto res = csql::bind_one<only_id>(
+            db->query("SELECT 3 AS id UNION ALL SELECT 1 UNION ALL SELECT 2"));
+        ASSERT_TRUE(res) << message_of(res);
+        EXPECT_EQ(res->id, 3);
+    }
+
+    TEST_F(BindAllTest, OneNoRowFails) {
+        auto res = csql::bind_one<user>(db->query("SELECT id, name, score, avatar FROM users"));
+        ASSERT_FALSE(res);
+        EXPECT_THAT(message_of(res), HasSubstr("not found row"));
+    }
+
+    TEST_F(BindAllTest, OnePrepareFailurePropagates) {
+        auto res = csql::bind_one<only_id>(db->query("SELECT id FROM no_such_table"));
+        ASSERT_FALSE(res);
+        const auto msg = message_of(res);
+        EXPECT_THAT(msg, HasSubstr("no such table"));
+        EXPECT_THAT(msg, Not(HasSubstr("not found row")));
+    }
+
+    TEST_F(BindAllTest, OneQueryValidationFailurePropagates) {
+        auto res = csql::bind_one<only_id>(db->query("SELECT ? AS id"));
+        ASSERT_FALSE(res);
+        EXPECT_THAT(message_of(res), HasSubstr("bind count mismatch"));
+    }
+
+    TEST_F(BindAllTest, OneBindFailurePropagates) {
+        exec_ok("INSERT INTO users VALUES(1, NULL, NULL, NULL)");
+        auto res = csql::bind_one<user>(db->query("SELECT id, name, score, avatar FROM users"));
+        ASSERT_FALSE(res);
+        EXPECT_THAT(message_of(res), HasSubstr("value is null: key=name"));
+    }
+
+    TEST_F(BindAllTest, OneFailsWhenLaterRowFails) {
+        // 전부 읽은 뒤 첫 행을 고르므로, 첫 행이 멀쩡해도 뒤 행이 틀리면 실패 (지금 동작)
+        auto bind_ng = csql::bind_one<only_id>(db->query("SELECT 1 AS id UNION ALL SELECT 'x'"));
+        ASSERT_FALSE(bind_ng);
+        EXPECT_THAT(message_of(bind_ng), HasSubstr("type mismatch"));
+
+        auto step_ng = csql::bind_one<only_id>(
+            db->query("SELECT 1 AS id UNION ALL SELECT abs(-9223372036854775807 - 1)"));
+        ASSERT_FALSE(step_ng);
+        EXPECT_THAT(message_of(step_ng), HasSubstr("integer overflow"));
+    }
+
+    TEST_F(BindAllTest, OneNullCursorFails) {
+        auto res =
+            csql::bind_one<only_id>(ctls::result<csql::cursor>{csql::cursor{nullptr, nullptr}});
+        ASSERT_FALSE(res);
+        EXPECT_THAT(message_of(res), HasSubstr("cursor is nullptr"));
+    }
+
+    TEST_F(BindAllTest, OneReleasesMutexAndStatement) {
+        // 성공 / 행 없음 / bind 실패 모두 끝나면 mutex 가 풀리고, TearDown 의 close 가 SQLITE_OK
+        auto ok = csql::bind_one<only_id>(db->query("SELECT 1 AS id UNION ALL SELECT 2"));
+        ASSERT_TRUE(ok) << message_of(ok);
+        ASSERT_TRUE(db->get_mutex().try_lock());
+        db->get_mutex().unlock();
+
+        auto none = csql::bind_one<only_id>(db->query("SELECT id FROM users"));
+        ASSERT_FALSE(none);
+        ASSERT_TRUE(db->get_mutex().try_lock());
+        db->get_mutex().unlock();
+
+        auto ng = csql::bind_one<only_id>(db->query("SELECT 'x' AS id UNION ALL SELECT 2"));
+        ASSERT_FALSE(ng);
+        ASSERT_TRUE(db->get_mutex().try_lock());
+        db->get_mutex().unlock();
+    }
+
     // ---------------------------------------------------------------- bind_all (cursor_trx)
     // manager::transact 처럼 lock 을 잡은 채로 database_trx 를 만든다.
     // lock / trx 는 db 보다 먼저 정리해야 해서 optional 로 들고 TearDown 에서 먼저 reset 한다.
@@ -1030,6 +1153,92 @@ namespace {
 
     TEST_F(BindAllTrxTest, ResultNullCursorFails) {
         auto res = csql::bind_all<only_id>(
+            ctls::result<csql::cursor_trx>{csql::cursor_trx{*lock, csql::cursor{nullptr, nullptr}}});
+        ASSERT_FALSE(res);
+        EXPECT_THAT(message_of(res), HasSubstr("cursor is nullptr"));
+    }
+
+    // ---------------------------------------------------------------- bind_one (result<cursor_trx>)
+    TEST_F(BindAllTrxTest, OneReturnsSingleRow) {
+        exec_ok("INSERT INTO users VALUES(1, 'alice', NULL, X'FF')");
+        auto res = csql::bind_one<user>(trx->query("SELECT id, name, score, avatar FROM users"));
+        ASSERT_TRUE(res) << message_of(res);
+        EXPECT_EQ(res->name, "alice");
+        EXPECT_FALSE(res->score.has_value());
+        EXPECT_EQ(*res->avatar, (csql::sqlite_blob{0xFF}));
+    }
+
+    TEST_F(BindAllTrxTest, OneWithBindArgs) {
+        exec_ok("INSERT INTO users VALUES(1, 'a', NULL, NULL), (2, 'b', NULL, NULL)");
+        auto res = csql::bind_one<only_id>(
+            trx->query("SELECT id FROM users WHERE name = ?", csql::sqlite_text{"b"}));
+        ASSERT_TRUE(res) << message_of(res);
+        EXPECT_EQ(res->id, 2);
+    }
+
+    TEST_F(BindAllTrxTest, OneMovedFromLvalue) {
+        auto cur = trx->query("SELECT 9 AS id");
+        ASSERT_TRUE(cur) << message_of(cur);
+        auto res = csql::bind_one<only_id>(std::move(cur));
+        ASSERT_TRUE(res) << message_of(res);
+        EXPECT_EQ(res->id, 9);
+    }
+
+    TEST_F(BindAllTrxTest, OneReturnsFirstOfManyRows) {
+        auto res = csql::bind_one<only_id>(trx->query("SELECT 2 AS id UNION ALL SELECT 1"));
+        ASSERT_TRUE(res) << message_of(res);
+        EXPECT_EQ(res->id, 2);
+    }
+
+    TEST_F(BindAllTrxTest, OneNoRowFails) {
+        auto res = csql::bind_one<only_id>(trx->query("SELECT id FROM users"));
+        ASSERT_FALSE(res);
+        EXPECT_THAT(message_of(res), HasSubstr("not found row"));
+        EXPECT_TRUE(lock->owns_lock());
+    }
+
+    TEST_F(BindAllTrxTest, OneKeepsLockHeld) {
+        auto res = csql::bind_one<only_id>(trx->query("SELECT 1 AS id"));
+        ASSERT_TRUE(res) << message_of(res);
+        EXPECT_TRUE(lock->owns_lock());
+        EXPECT_TRUE(locked_by_other());
+    }
+
+    TEST_F(BindAllTrxTest, OneSeesRowsInTransaction) {
+        exec_ok("BEGIN IMMEDIATE");
+        exec_ok("INSERT INTO users VALUES(10, 'tx', NULL, NULL)");
+        auto in_tx = csql::bind_one<only_id>(trx->query("SELECT id FROM users"));
+        ASSERT_TRUE(in_tx) << message_of(in_tx);
+        EXPECT_EQ(in_tx->id, 10);
+
+        exec_ok("ROLLBACK");
+        auto after = csql::bind_one<only_id>(trx->query("SELECT id FROM users"));
+        ASSERT_FALSE(after);
+        EXPECT_THAT(message_of(after), HasSubstr("not found row"));
+    }
+
+    TEST_F(BindAllTrxTest, OnePrepareFailurePropagates) {
+        auto res = csql::bind_one<only_id>(trx->query("SELECT id FROM no_such_table"));
+        ASSERT_FALSE(res);
+        EXPECT_THAT(message_of(res), HasSubstr("no such table"));
+        EXPECT_TRUE(lock->owns_lock());
+    }
+
+    TEST_F(BindAllTrxTest, OneBindFailurePropagates) {
+        auto res = csql::bind_one<only_id>(trx->query("SELECT 1 AS id UNION ALL SELECT 'x'"));
+        ASSERT_FALSE(res);
+        EXPECT_THAT(message_of(res), HasSubstr("type mismatch"));
+    }
+
+    TEST_F(BindAllTrxTest, OneStepFailurePropagates) {
+        auto res =
+            csql::bind_one<only_id>(trx->query("SELECT abs(-9223372036854775807 - 1) AS id"));
+        ASSERT_FALSE(res);
+        EXPECT_THAT(message_of(res), HasSubstr("integer overflow"));
+    }
+
+    TEST_F(BindAllTrxTest, OneNullCursorFails) {
+        auto res = csql::bind_one<only_id>(
             ctls::result<csql::cursor_trx>{csql::cursor_trx{*lock, csql::cursor{nullptr, nullptr}}});
         ASSERT_FALSE(res);
         EXPECT_THAT(message_of(res), HasSubstr("cursor is nullptr"));

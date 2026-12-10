@@ -112,6 +112,22 @@ namespace csql {
         return bind_all<R>(*cur);
     }
 
+    template <row_mappable R> ctls::result<R> bind_one(ctls::result<cursor> cur) {
+        if (!cur) {
+            return cur;
+        }
+        auto list = bind_all<R>(*cur);
+        if (!list) {
+            return list;
+        }
+
+        if (list->empty()) {
+            return ctls::failed("not found row");
+        }
+
+        return std::move(list->front());
+    }
+
     template <row_mappable R> ctls::result<std::vector<R>> bind_all(cursor_trx& cur) {
         std::vector<R> res;
 
@@ -143,6 +159,22 @@ namespace csql {
         }
 
         return bind_all<R>(*cur);
+    }
+
+    template <row_mappable R> ctls::result<R> bind_one(ctls::result<cursor_trx> cur) {
+        if (!cur) {
+            return cur;
+        }
+        auto list = bind_all<R>(*cur);
+        if (!list) {
+            return list;
+        }
+
+        if (list->empty()) {
+            return ctls::failed("not found row");
+        }
+
+        return std::move(list->front());
     }
 
 } // namespace csql
