@@ -35,7 +35,7 @@ include(FetchContent)
 FetchContent_Declare(
         ctls
         GIT_REPOSITORY https://github.com/d3v-friends/cpp-tools.git
-        GIT_TAG v0.0.48
+        GIT_TAG v0.0.71
 )
 FetchContent_MakeAvailable(ctls)
 list(APPEND PACKAGES

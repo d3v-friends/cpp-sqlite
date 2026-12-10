@@ -104,6 +104,14 @@ namespace csql {
         return res;
     }
 
+    template <row_mappable R>
+    ctls::result<std::vector<R>> bind_all(ctls::result<cursor> cur) {
+        if (!cur) {
+            return cur;
+        }
+        return bind_all<R>(*cur);
+    }
+
     template <row_mappable R> ctls::result<std::vector<R>> bind_all(cursor_trx& cur) {
         std::vector<R> res;
 
@@ -127,6 +135,16 @@ namespace csql {
 
         return res;
     }
+
+    template <row_mappable R>
+    ctls::result<std::vector<R>> bind_all(ctls::result<cursor_trx> cur) {
+        if (!cur) {
+            return cur;
+        }
+
+        return bind_all<R>(*cur);
+    }
+
 } // namespace csql
 
 // IMAKE_COLUMNS(구조체, 필드...) -> static constexpr auto columns() 생성 (컬럼 이름 =
